@@ -19,12 +19,16 @@ spec.loader.exec_module(m)
 class QueueTests(unittest.TestCase):
     def setUp(self):
         with m.db() as c:
+            c.execute('DELETE FROM library_videos')
+            c.execute('DELETE FROM search_history')
+            c.execute('DELETE FROM personal_plays')
             c.execute('DELETE FROM songs')
             c.execute('DELETE FROM player_events')
             c.execute('DELETE FROM search_cache')
             c.execute('DELETE FROM profiles')
             c.execute('DELETE FROM video_details')
-            c.execute("UPDATE settings SET paused=0,accepting=1,player='',heartbeat=0")
+            c.execute('DELETE FROM skip_votes')
+            c.execute("UPDATE settings SET paused=0,accepting=1,autoplay=1,player='',heartbeat=0")
         m.hits.clear()
         m.search_retry_until = 0
         self.guest = m.app.test_client()
@@ -34,8 +38,8 @@ class QueueTests(unittest.TestCase):
         self.meta.start()
         self.addCleanup(self.meta.stop)
 
-    def add(self, vid='abcdefghijk', guest=None):
-        return (guest or self.guest).post('/api/queue', json=dict(video_id=vid, guest='<b>Guest</b>'))
+    def add(self, vid='abcdefghijk', guest=None, hidden=False, dedication=''):
+        return (guest or self.guest).post('/api/queue', json=dict(video_id=vid, guest='<b>Guest</b>', hidden=hidden, dedication=dedication))
 
     def state(self):
         return self.guest.get('/api/state').json
@@ -62,6 +66,28 @@ class QueueTests(unittest.TestCase):
         self.host.post('/api/host/player', json={'client':'tv','ended':first})
         self.assertEqual(self.state()['now']['id'], second)
 
+    def test_guest_can_cancel_own_pick_and_add_it_again(self):
+        self.add()
+        song = self.state()['queue'][0]
+        self.assertTrue(song['mine'])
+        self.assertFalse(self.host.get('/api/state').json['queue'][0]['mine'])
+        self.assertEqual(self.guest.post('/api/queue/cancel', json={'id':song['id']}).status_code, 200)
+        self.assertEqual(self.state()['queue'], [])
+        self.assertEqual(self.add().status_code, 201)
+
+    def test_cancellation_protects_other_guests_and_playing_songs(self):
+        self.add()
+        song_id = self.state()['queue'][0]['id']
+        self.assertEqual(self.host.post('/api/queue/cancel', json={'id':song_id}).status_code, 409)
+        self.host.post('/api/host/player', json={'client':'tv'})
+        self.assertEqual(self.guest.post('/api/queue/cancel', json={'id':song_id}).status_code, 409)
+        self.assertEqual(self.state()['now']['id'], song_id)
+
+    def test_cancel_validation_and_cross_site_protection(self):
+        for value in (None, True, [], '1', -1):
+            self.assertEqual(self.guest.post('/api/queue/cancel', json={'id':value}).status_code, 400)
+        self.assertEqual(self.guest.post('/api/queue/cancel', json={'id':1}, headers={'Origin':'https://evil.example'}).status_code, 403)
+
     def test_only_one_player(self):
         self.host.post('/api/host/player', json={'client':'tv'})
         self.assertEqual(self.host.post('/api/host/player', json={'client':'second'}).status_code, 409)
@@ -85,6 +111,77 @@ class QueueTests(unittest.TestCase):
         song_id=self.state()['now']['id']
         self.assertEqual(self.host.post('/api/host/player', json={'client':'other','error_code':5,'song_id':song_id}).status_code,409)
         self.assertIsNone(self.host.get('/api/state').json['last_player_error'])
+
+    def test_guest_session_cookie_persists_across_browser_restarts(self):
+        cookie = self.guest.get('/api/state').headers.get('Set-Cookie', '')
+        self.assertIn('Expires=', cookie)
+
+    def test_hidden_pick_is_masked_for_others_until_playing(self):
+        self.add(hidden=True)
+        mine = self.state()['queue'][0]
+        self.assertTrue(mine['hidden']); self.assertFalse(mine['masked'])
+        self.assertEqual(mine['title'], 'Track abcdefghijk')
+        other = self.host.get('/api/state').json['queue'][0]
+        self.assertTrue(other['masked'])
+        self.assertEqual(other['display_title'], 'Next song is hidden')
+        self.assertIsNone(other['video_id'])
+        self.assertEqual(other['guest'], '')
+        self.host.post('/api/host/player', json={'client': 'tv'})
+        now = self.state()['now']
+        self.assertFalse(now['masked'])
+        self.assertEqual(now['title'], 'Track abcdefghijk')
+
+    def test_unhidden_pick_is_visible_to_everyone(self):
+        self.add()
+        self.assertFalse(self.host.get('/api/state').json['queue'][0]['masked'])
+
+    def test_autoplay_picks_from_recent_played_when_queue_empty(self):
+        self.add()
+        self.host.post('/api/host/player', json={'client': 'tv'})
+        first_id = self.state()['now']['id']
+        self.host.post('/api/host/player', json={'client': 'tv', 'ended': first_id})
+        now = self.state()['now']
+        self.assertIsNotNone(now)
+        self.assertEqual(now['video_id'], 'abcdefghijk')
+        self.assertEqual(now['guest'], 'Qbeat Radio')
+
+    def test_autoplay_can_be_disabled(self):
+        self.add()
+        self.host.post('/api/host/player', json={'client': 'tv'})
+        first_id = self.state()['now']['id']
+        self.assertEqual(self.host.post('/api/host/control', json={'action': 'autoplay', 'enabled': False}).status_code, 200)
+        self.assertFalse(self.state()['autoplay'])
+        self.host.post('/api/host/player', json={'client': 'tv', 'ended': first_id})
+        self.assertIsNone(self.state()['now'])
+
+    def test_dedication_is_stored_truncated_and_masked_with_hidden_pick(self):
+        self.add(dedication='  for the birthday girl 🎂  ' + 'x'*100)
+        mine = self.state()['queue'][0]
+        self.assertEqual(mine['dedication'], ('for the birthday girl 🎂  ' + 'x'*100).strip()[:80])
+        self.add('bcdefghijkl', hidden=True, dedication='a secret dedication')
+        other = self.host.get('/api/state').json['queue'][1]
+        self.assertTrue(other['masked'])
+        self.assertEqual(other['dedication'], '')
+
+    def test_skip_vote_requires_threshold_and_is_per_guest(self):
+        self.add()
+        self.host.post('/api/host/player', json={'client': 'tv'})
+        song_id = self.state()['now']['id']
+        self.assertEqual(self.guest.post('/api/queue/skip-vote', json={}).status_code, 200)
+        state = self.state()
+        self.assertEqual(state['skip_votes'], 1)
+        self.assertTrue(state['skip_voted'])
+        self.assertEqual(self.guest.post('/api/queue/skip-vote', json={}).json['votes'], 1)
+        other1, other2 = m.app.test_client(), m.app.test_client()
+        other1.post('/api/queue/skip-vote', json={})
+        result = other2.post('/api/queue/skip-vote', json={})
+        self.assertTrue(result.json['skipped'])
+        with m.db() as c:
+            self.assertEqual(c.execute('SELECT status FROM songs WHERE id=?', (song_id,)).fetchone()[0], 'skipped')
+        self.assertEqual(self.state()['skip_votes'], 0)
+
+    def test_skip_vote_requires_something_playing(self):
+        self.assertEqual(self.guest.post('/api/queue/skip-vote', json={}).status_code, 400)
 
     def test_pause_and_requests(self):
         self.host.post('/api/host/control', json={'action':'requests','enabled':False})
@@ -146,6 +243,30 @@ class QueueTests(unittest.TestCase):
             result=self.guest.get('/api/search?q=artist')
             self.assertEqual(result.status_code,200)
             self.assertEqual(result.json['results'][0]['duration_label'],'Length unavailable')
+
+    def test_restricted_search_results_cannot_be_queued(self):
+        videos = {'items':[
+            {'id':'abcdefghijk','contentDetails':{'duration':'PT3M','contentRating':{'ytRating':'ytAgeRestricted'}},'status':{'embeddable':True}},
+            {'id':'bcdefghijkl','contentDetails':{'duration':'PT3M'},'status':{'embeddable':False}},
+            {'id':'cdefghijklm','contentDetails':{'duration':'PT3M'},'status':{'embeddable':True}}]}
+        with patch.object(m,'API_KEY','test-key'),patch.object(m,'remote_json',return_value=videos) as remote:
+            results = m.enrich_durations([dict(video_id=v['id']) for v in videos['items']])
+            self.assertIn('Age-restricted', results[0]['blocked_reason'])
+            self.assertIn('Embedding blocked', results[1]['blocked_reason'])
+            self.assertEqual(results[2]['blocked_reason'], '')
+            for vid in ('abcdefghijk','bcdefghijkl'):
+                self.assertEqual(self.add(vid).status_code, 422)
+            self.assertEqual(self.add('cdefghijklm').status_code, 201)
+            self.assertEqual(remote.call_count, 1)
+            link = self.guest.get('/api/search?q=https://youtu.be/abcdefghijk')
+            self.assertIn('Age-restricted', link.json['results'][0]['blocked_reason'])
+
+    def test_restriction_failure_is_not_cached_as_a_block(self):
+        with patch.object(m,'API_KEY','test-key'),patch.object(m,'remote_json',side_effect=URLError('timeout')):
+            result = m.enrich_durations([dict(video_id='abcdefghijk')])[0]
+            self.assertEqual(result['blocked_reason'], '')
+        with m.db() as c:
+            self.assertIsNone(c.execute('SELECT blocked_reason FROM video_details').fetchone()[0])
 
     def test_search_distinguishes_quota_and_configuration_errors(self):
         for reason,phrase in [('quotaExceeded','daily search allowance'),('accessNotConfigured','API key')]:

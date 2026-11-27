@@ -204,6 +204,7 @@ def register_personal(app, db, metadata, error, limited, format_track):
             return error('Choose a valid video.')
         try:
             song = metadata(vid)
+            app.remember_videos([song])
         except (HTTPError, URLError, TimeoutError, ValueError, KeyError):
             return error('That video is unavailable. Try another song.', 422)
         try:
@@ -225,6 +226,38 @@ def register_personal(app, db, metadata, error, limited, format_track):
             return error('Playlist not found.', 404)
         with db() as c:
             c.execute('DELETE FROM playlist_tracks WHERE id=? AND playlist_id=?', (track_id, playlist_id))
+        return jsonify(ok=True)
+
+    @bp.get('/api/personal/history')
+    @auth
+    def history():
+        with db() as c:
+            rows = c.execute('''SELECT v.*,COUNT(*) AS completed,MAX(p.created) AS last_played
+                FROM personal_plays p JOIN library_videos v ON v.video_id=p.video_id
+                WHERE p.account_id=? AND v.updated>? GROUP BY p.video_id
+                ORDER BY last_played DESC LIMIT 100''', (g.account['id'], time.time()-30*86400)).fetchall()
+        return jsonify(results=[format_track(dict(r)) for r in rows])
+
+    @bp.post('/api/personal/history')
+    @auth
+    def record_play():
+        data = request.get_json() or {}
+        vid = str(data.get('video_id', ''))
+        token = str(data.get('token', ''))
+        if not re.fullmatch(r'[a-f0-9]{32}', token) or not re.fullmatch(r'[A-Za-z0-9_-]{11}', vid):
+            return error('Invalid playback record.')
+        if limited(('personal-history', g.account['id']), 30, 60):
+            return error('Please wait before recording another play.', 429)
+        with db() as c:
+            track = c.execute('SELECT t.* FROM playlist_tracks t JOIN playlists p ON p.id=t.playlist_id WHERE t.video_id=? AND p.account_id=? LIMIT 1', (vid, g.account['id'])).fetchone()
+            if not track:
+                track = c.execute('SELECT 1 FROM personal_plays WHERE video_id=? AND account_id=? LIMIT 1', (vid, g.account['id'])).fetchone()
+        if not track:
+            return error('Choose a video from your playlists.', 404)
+        # Store only IDs and Qbeat activity; metadata remains in the refreshable catalog.
+        with db() as c:
+            c.execute('INSERT OR IGNORE INTO personal_plays VALUES(?,?,?,?)',
+                      (token, g.account['id'], vid, time.time()))
         return jsonify(ok=True)
 
     @bp.post('/api/personal/link-tv')
@@ -335,6 +368,7 @@ def register_personal(app, db, metadata, error, limited, format_track):
                 return error('Another player is active for this TV. Close it and wait 15 seconds.', 409)
             tracks = source_tracks(c, source)
             if tracks and data.get('ended') == tracks[0]['id']:
+                c.execute('INSERT INTO personal_plays VALUES(?,?,?,?)', (secrets.token_hex(16), source['account_id'], tracks[0]['video_id'], time.time()))
                 c.execute('UPDATE tv_sources SET after_track=? WHERE tv_id=?', (tracks[0]['id'], source['tv_id']))
             c.execute('UPDATE tv_sources SET client=?,heartbeat=? WHERE tv_id=?', (client, time.time(), source['tv_id']))
         return jsonify(ok=True)

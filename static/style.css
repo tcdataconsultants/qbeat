@@ -50,3 +50,11 @@
 .video-countdown{font-family:'Space Grotesk',sans-serif;font-variant-numeric:tabular-nums;color:var(--lime);font-size:18px;text-align:right;padding:7px 14px;margin:0}.tv-stage .video-countdown{background:var(--bg)}
 
 .track-duration{display:inline-block;margin-top:5px;padding:3px 7px;border:1px solid var(--line);border-radius:5px;color:var(--lime);font-family:'Space Grotesk',sans-serif;font-variant-numeric:tabular-nums;font-size:11px;line-height:1.2}
+
+.history-panel{margin:28px 0;padding-top:20px;border-top:1px solid #45414c}.history-panel .controls{flex-wrap:wrap}.history-panel .track h3{overflow-wrap:anywhere}.history-search{display:flex;flex-direction:column;gap:6px;padding:12px 0;border-bottom:1px solid #45414c;overflow-wrap:anywhere}
+
+.track-hidden .hidden-art{width:70px;height:48px;border-radius:6px;background:#201d28;display:grid;place-items:center;font-size:21px;flex-shrink:0}.track-hidden h3{color:var(--muted)}.hidden-tag{font-size:10px;font-weight:500;color:var(--purple);white-space:nowrap}
+
+.dedication-field{display:flex;flex-direction:column;gap:6px;margin:10px 0;font-size:12px}.dedication-field input{font-size:13px}
+.dedication{font-style:italic;color:var(--lime);font-size:12px;margin:5px 0 0;overflow-wrap:anywhere}.track .dedication{margin-top:6px}#intro-dedication{font-size:15px;margin-top:10px}
+#skip-vote{margin-top:12px;font-size:11px;padding:10px 8px}

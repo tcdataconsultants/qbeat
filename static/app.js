@@ -3,6 +3,7 @@ const mode = location.pathname === '/player' ? 'player' : location.pathname === 
 const esc = text => String(text ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let state, toastTimer, searchSerial = 0, player, ready = false, started = false, busy = false, loadedId = null;
 let blocked = false;
+let historyInitialized=false, libraryView='mine', libraryOffset=0, librarySerial=0, historyOffset=0, popularOffset=0, activityOffset=0;
 let captionsEnabled = false;
 let introTimer, introId=null;
 let countdownEnabled=false;
@@ -22,10 +23,16 @@ async function api(path, data) {
 }
 function toast(message) { $('toast').textContent = message; $('toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').hidden = true, 5000); }
 function row(song, index, result = false) {
+  if (!result && song.masked) {
+    return `<div class="track track-hidden"><span class="number">${String(index+1).padStart(2,'0')}</span><div class="hidden-art" aria-hidden="true">🙈</div><div class="info"><h3>Next song is hidden</h3><p>The picker wants it to be a surprise.</p></div>${state?.host && mode === 'host' ? `<button class="text-button" data-remove="${song.id}" aria-label="Remove hidden song">Remove</button>` : ''}</div>`;
+  }
   const color=/^#[a-f0-9]{6}$/i.test(song.guest_color||'')?song.guest_color:'#d6fa77';
   const avatar=song.guest_photo&&/^\/avatars\/[a-f0-9]{32}\.jpg$/.test(song.guest_photo)?`<img class="guest-avatar tiny" src="${song.guest_photo}" alt="" loading="lazy">`:`<span class="guest-avatar tiny">${esc(song.guest_icon||'♫')}</span>`;
+  const restriction=result&&song.blocked_reason?`<p class="track-restriction">${esc(song.blocked_reason)}</p>`:'';
   const length=result?`<span class="track-duration" aria-label="Video length">${esc(song.duration_label||'Length unavailable')}</span>`:'';
-  return `<div class="track">${result ? '' : `<span class="number">${String(index+1).padStart(2,'0')}</span>`}<img src="${thumb(song.video_id)}" alt="" loading="lazy"><div class="info"><h3>${esc(result?song.title:(song.display_title||song.title))}</h3><p>${esc(result?song.artist:(song.display_artist||song.artist))}</p>${length}${result?'':`<p class="picked-by"><span>Picked by <strong style="color:${color}">${esc(song.guest)}</strong></span>${avatar}</p>`}</div>${result ? `<button data-add="${esc(song.video_id)}" ${state && !state.accepting ? 'disabled' : ''}>+ Add</button>` : state?.host && mode === 'host' ? `<button class="text-button" data-remove="${song.id}" aria-label="Remove ${esc(song.title)}">Remove</button>` : ''}</div>`;
+  const hiddenTag=(!result&&song.hidden&&song.mine)?' <span class="hidden-tag" title="Only you can see this pick until it plays">🙈 Hidden from others</span>':'';
+  const dedication=(!result&&song.dedication)?`<p class="dedication">“${esc(song.dedication)}”</p>`:'';
+  return `<div class="track">${result ? '' : `<span class="number">${String(index+1).padStart(2,'0')}</span>`}<img src="${thumb(song.video_id)}" alt="" loading="lazy"><div class="info"><h3>${esc(result?song.title:(song.display_title||song.title))}${hiddenTag}</h3><p>${esc(result?song.artist:(song.display_artist||song.artist))}</p>${length}${restriction}${dedication}${result?'':`<p class="picked-by"><span>Picked by <strong style="color:${color}">${esc(song.guest)}</strong></span>${avatar}</p>`}</div>${result ? `<button data-add="${esc(song.video_id)}" ${song.blocked_reason || (state && !state.accepting) ? 'disabled' : ''}>${song.blocked_reason ? 'Unavailable' : '+ Add'}</button>` : state?.host && mode === 'host' ? `<button class="text-button" data-remove="${song.id}" aria-label="Remove ${esc(song.title)}">Remove</button>` : song.mine ? `<button class="text-button" data-cancel="${song.id}" aria-label="Cancel ${esc(song.title)}">Cancel</button>` : ''}</div>`;
 }
 function render() {
   const needsLogin = mode !== 'guest' && !state.host;
@@ -41,27 +48,35 @@ function render() {
   $('now-artist').innerHTML = state.now ? `${esc(state.now.display_artist||state.now.artist)} · Picked by <strong style="color:${nowColor}">${esc(state.now.guest)}</strong> ${esc(state.now.guest_icon||'♫')}` : 'Add the first song to get things going.';
   $('now-art').hidden = !state.now;
   if (state.now) $('now-art').src = thumb(state.now.video_id);
+  $('now-dedication').textContent = state.now?.dedication ? '“'+state.now.dedication+'”' : '';
+  $('now-dedication').hidden = !state.now?.dedication;
+  $('skip-vote').hidden = mode !== 'guest' || !state.now;
+  $('skip-vote').textContent = `👎 Skip (${state.skip_votes||0}/${state.skip_vote_threshold||0})`;
+  $('skip-vote').disabled = !!state.skip_voted;
   $('player-status').textContent = state.player_online ? (state.paused ? '● Player paused' : '● Player connected') : '○ Player offline';
   $('search-hint').textContent = !state.accepting ? 'Requests are closed for now. Enjoy the music.' : state.search_enabled ? 'Search YouTube or paste a video link. Up to 3 waiting picks per guest.' : 'Link mode is ready: paste a YouTube video link. Song and artist search will open once the host connects YouTube search.';
   $('search').placeholder = state.search_enabled ? 'Search a song, artist, or paste a YouTube link' : 'Paste a YouTube video link';
   $('pause').textContent = $('player-pause').textContent = state.paused ? 'Resume ▶' : 'Pause Ⅱ';
   $('requests').textContent = state.accepting ? 'Close requests' : 'Open requests';
+  $('autoplay').textContent = state.autoplay ? 'Autoplay: on' : 'Autoplay: off';
+  $('autoplay').setAttribute('aria-pressed', state.autoplay);
   $('guest-link').href = state.guest_url;
   $('connection').hidden = state.player_online || needsLogin || mode === 'player';
   $('connection').textContent = 'The TV player isn’t connected yet. You can still add songs; they’ll wait in the queue.';
 }
-async function refresh() { state = await api('state'); render(); }
+async function refresh() { state = await api('state'); render(); if (!historyInitialized && (mode==='guest' || (mode==='host' && state.host))) { historyInitialized=true; if(mode==='guest')loadLibrary(); else loadHostHistory(); } }
 $('login-form').onsubmit = async e => { e.preventDefault(); try { await api('login', {pin:$('pin').value}); $('pin').value=''; await refresh(); } catch(e) { $('login-error').textContent=e.message; } };
 $('search-form').onsubmit = async e => {
   e.preventDefault(); const serial = ++searchSerial;
   $('welcome').hidden = true; $('results').innerHTML=''; $('search-status').textContent='Looking on YouTube…';
   try { const data = await api('search?q='+encodeURIComponent($('search').value)+($('karaoke-search').checked?'&karaoke=1':'')); if(serial !== searchSerial) return; $('results').innerHTML = data.results.map((s,i)=>row(s,i,true)).join(''); $('search-status').textContent = data.results.length ? `${data.results.length} ${data.results.length === 1 ? 'track' : 'tracks'} found on YouTube` : 'No tracks found. Try another artist or song.'; } catch(e) { if(serial === searchSerial) $('search-status').textContent=e.message; }
 };
-$('results').onclick = async e => {
+async function addFromHistoryOrSearch(e) {
   const button=e.target.closest('[data-add]'); if(!button) return;
   button.disabled=true;
-  try { const guest=$('guest-name').value; if(mode==='guest')await saveProfile(false);try {localStorage.setItem('qbeat-name',guest);} catch(_) {} await api('queue',{video_id:button.dataset.add,guest}); toast('Your pick is in the queue. Nice one.'); button.textContent='Queued ✓'; await refresh(); } catch(e) { toast(e.message); button.disabled=false; }
+  try { const guest=$('guest-name').value; if(mode==='guest')await saveProfile(false);try {localStorage.setItem('qbeat-name',guest);} catch(_) {} await api('queue',{video_id:button.dataset.add,guest,hidden:$('hide-pick')?.checked||false,dedication:$('dedication')?.value||''}); toast('Your pick is in the queue. Nice one.'); button.textContent='Queued ✓'; if($('dedication'))$('dedication').value=''; await refresh(); if(mode==='guest')loadLibrary(); } catch(e) { toast(e.message); button.disabled=false; }
 };
+$('results').onclick = $('library-results').onclick = addFromHistoryOrSearch;
 function renderProfile() {
   $('profile-label').textContent=profile.name||'Make it yours';$('profile-label').style.color=profile.color;
   $('profile-avatar').innerHTML=profile.photo?`<img src="${esc(profile.photo)}" alt="Your guest photo">`:esc(profile.icon);
@@ -101,7 +116,24 @@ async function control(action, extra={}) { try { await api('host/control',{actio
 $('pause').onclick = $('player-pause').onclick = () => control(state.paused ? 'resume' : 'pause');
 $('skip').onclick = $('player-skip').onclick = () => control('skip');
 $('requests').onclick = () => control('requests',{enabled:!state.accepting});
-$('queue').onclick = e => { const b=e.target.closest('[data-remove]'); if(b) control('remove',{id:Number(b.dataset.remove)}); };
+$('autoplay').onclick = () => control('autoplay',{enabled:!state.autoplay});
+$('skip-vote').onclick = async () => {
+  $('skip-vote').disabled = true;
+  try { const data = await api('queue/skip-vote',{}); toast(data.skipped ? 'Enough votes — skipping to the next song.' : `Skip vote counted (${data.votes}/${data.needed}).`); }
+  catch(e) { toast(e.message); }
+  finally { await refresh().catch(()=>{}); }
+};
+$('queue').onclick = async e => {
+  const cancel=e.target.closest('[data-cancel]');
+  if(cancel) {
+    cancel.disabled=true;
+    try { await api('queue/cancel',{id:Number(cancel.dataset.cancel)}); toast('Your queued song has been cancelled.'); await refresh(); }
+    catch(error) { toast(error.message); await refresh().catch(()=>{}); cancel.disabled=false; }
+    return;
+  }
+  const remove=e.target.closest('[data-remove]');
+  if(remove) control('remove',{id:Number(remove.dataset.remove)});
+};
 $('logout').onclick = async () => { await api('host/logout',{}); await refresh(); };
 $('copy-link').onclick = async () => {
   try { if(navigator.clipboard) {await navigator.clipboard.writeText(state.guest_url); toast('Invite link copied.');} else {prompt('Copy this guest link:',state.guest_url);} } catch(_) {prompt('Copy this guest link:',state.guest_url);}
@@ -159,6 +191,8 @@ function syncPlayer() {
     $('intro-name').textContent='Picked by '+state.now.guest+' '+(state.now.guest_icon||'♫');
     $('intro-name').style.color=/^#[a-f0-9]{6}$/i.test(state.now.guest_color||'')?state.now.guest_color:'#d6fa77';
     $('intro-track').textContent=(state.now.display_artist||state.now.artist)+' · '+(state.now.display_title||state.now.title);
+    $('intro-dedication').textContent=state.now.dedication?'“'+state.now.dedication+'”':'';
+    $('intro-dedication').hidden=!state.now.dedication;
     $('intro-avatar').innerHTML=state.now.guest_photo&&/^\/avatars\/[a-f0-9]{32}\.jpg$/.test(state.now.guest_photo)?`<img src="${state.now.guest_photo}" alt="">`:esc(state.now.guest_icon||'♫');
     const slide=$('intro-slide');slide.style.animation='none';void slide.offsetWidth;slide.style.animation='';
     const expected=loadedId;
@@ -204,3 +238,42 @@ async function tick() {
   } finally {busy=false;}
 }
 tick(); setInterval(tick,3000);
+
+async function loadLibrary(append=false) {
+  const serial=++librarySerial;
+  if(!append)libraryOffset=0;
+  $('library-status').textContent='Loading saved videos…';
+  try {
+    const data=await api('library?view='+libraryView+'&q='+encodeURIComponent($('library-query').value)+'&offset='+libraryOffset);
+    if(serial!==librarySerial)return;
+    const markup=data.results.map((song,i)=>row({...song,duration_label:song.completed!==undefined?`${song.chosen} chosen · ${song.completed} completed`:'Saved video'},i,true)).join('');
+    if(append)$('library-results').insertAdjacentHTML('beforeend',markup);else $('library-results').innerHTML=markup;
+    libraryOffset+=data.results.length;$('library-more').hidden=!data.more;
+    $('library-status').textContent=libraryOffset?'Saved videos · playback by YouTube':'No saved videos here yet. Search or request a song to get started.';
+  }catch(e){if(serial===librarySerial)$('library-status').textContent=e.message;}
+}
+$('library-form').onsubmit=e=>{e.preventDefault();loadLibrary();};
+$('library-tabs').onclick=e=>{const b=e.target.closest('[data-view]');if(!b)return;libraryView=b.dataset.view;for(const tab of $('library-tabs').querySelectorAll('button')){tab.setAttribute('aria-pressed',tab===b);tab.classList.toggle('secondary',tab!==b);}loadLibrary();};
+$('library-more').onclick=()=>loadLibrary(true);
+async function loadPopular(append=false) {
+  if(!append)popularOffset=0;
+  const data=await api('library?view=popular&offset='+popularOffset);
+  const markup=data.results.map((s,i)=>`<div class="track"><span class="number">${popularOffset+i+1}</span><div class="info"><h3>${esc(s.title)}</h3><p>${esc(s.artist)}</p><p>${s.chosen} chosen · ${s.completed} completed</p></div><a href="https://www.youtube.com/watch?v=${encodeURIComponent(s.video_id)}" target="_blank" rel="noopener">YouTube ↗</a></div>`).join('');
+  if(append)$('popular-results').insertAdjacentHTML('beforeend',markup);else $('popular-results').innerHTML=markup||'<p class="muted">No requests yet.</p>';
+  popularOffset+=data.results.length;$('popular-more').hidden=!data.more;
+}
+async function loadHostHistory(append=false) {
+  $('host-history').hidden=false;if(!append)historyOffset=0;
+  try {
+    const data=await api('host/history?offset='+historyOffset),t=data.totals;
+    $('history-totals').textContent=`${t.chosen||0} room requests · ${t.completed||0} completed · ${t.skipped||0} skipped · ${t.searches} searches · ${t.cached_searches} served from cache · ${t.personal_completed} personal completions`;
+    const markup=data.searches.map(s=>`<div class="history-search"><strong>${esc(s.query)}</strong><span class="muted">${esc(new Date(s.created*1000).toLocaleString())} · ${s.result_count} results${s.karaoke?' · karaoke':''}${s.cached?' · cached':''}</span></div>`).join('');
+    if(append)$('history-searches').insertAdjacentHTML('beforeend',markup);else $('history-searches').innerHTML=markup||'<p class="muted">Searches will appear here from now on.</p>';
+    historyOffset+=data.searches.length;$('history-more').hidden=!data.more;
+    if(!append){await loadPopular();await loadActivity();}
+  }catch(e){$('history-totals').textContent=e.message;}
+}
+$('history-refresh').onclick=()=>loadHostHistory();$('history-more').onclick=()=>loadHostHistory(true);$('popular-more').onclick=()=>loadPopular(true).catch(e=>toast(e.message));
+
+async function loadActivity(append=false){if(!append)activityOffset=0;const data=await api('host/activity?offset='+activityOffset);const markup=data.results.map(s=>`<div class="history-search"><strong>${esc(s.title)}</strong><span class="muted">${esc(s.artist)} · ${esc(s.source)} · ${esc(s.status)} · ${esc(new Date(s.requested*1000).toLocaleString())}${s.completed?' · completed '+esc(new Date(s.completed*1000).toLocaleString()):''}</span></div>`).join('');if(append)$('activity-results').insertAdjacentHTML('beforeend',markup);else $('activity-results').innerHTML=markup||'<p class="muted">No activity yet.</p>';activityOffset+=data.results.length;$('activity-more').hidden=!data.more;}
+$('activity-more').onclick=()=>loadActivity(true).catch(e=>toast(e.message));

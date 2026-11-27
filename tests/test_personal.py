@@ -8,7 +8,7 @@ HTTPS = 'https://localhost'
 class PersonalTests(unittest.TestCase):
     def setUp(self):
         with m.db() as c:
-            for table in ('personal_sessions','playlist_tracks','playlists','tv_sources','tv_pairs','tv_accounts','accounts','songs'):
+            for table in ('personal_plays','library_videos','search_history','personal_sessions','playlist_tracks','playlists','tv_sources','tv_pairs','tv_accounts','accounts','songs'):
                 c.execute('DELETE FROM '+table)
             c.execute("UPDATE settings SET paused=0,accepting=1,player='',heartbeat=0")
         m.hits.clear()
@@ -88,6 +88,7 @@ class PersonalTests(unittest.TestCase):
         self.tv.post('/api/host/player',json={'client':'tv','ended':first},base_url=HTTPS)
         second=self.tv.get('/api/host/tv/state',base_url=HTTPS).json['now']['id']
         self.assertNotEqual(first,second)
+        self.assertEqual(self.alice.get('/api/personal/history',base_url=HTTPS).json['results'][0]['completed'],1)
         self.tv.post('/api/host/player',json={'client':'tv','ended':first},base_url=HTTPS)
         self.assertEqual(self.tv.get('/api/host/tv/state',base_url=HTTPS).json['now']['id'],second)
         self.tv.post('/api/host/control',json={'action':'pause'},base_url=HTTPS)
@@ -97,6 +98,19 @@ class PersonalTests(unittest.TestCase):
         linked=self.alice.get('/api/personal/linked-tvs',base_url=HTTPS).json['tvs'][0]
         self.alice.post('/api/personal/unlink-tv',json={'id':linked['id']},base_url=HTTPS)
         self.assertEqual(self.tv.get('/api/host/tv/state',base_url=HTTPS).json['source']['mode'],'shared')
+
+    def test_personal_history_is_private_and_retries_are_deduplicated(self):
+        self.signup(self.alice,'alice');self.signup(self.bob,'bob')
+        pid=self.playlist(self.alice);self.add(self.alice,pid)
+        data={'video_id':'abcdefghijk','token':'a'*32}
+        for _ in range(2):
+            self.assertEqual(self.alice.post('/api/personal/history',json=data,base_url=HTTPS).status_code,200)
+        history=self.alice.get('/api/personal/history',base_url=HTTPS).json['results']
+        self.assertEqual(len(history),1)
+        self.assertEqual(history[0]['completed'],1)
+        self.assertEqual(self.bob.get('/api/personal/history',base_url=HTTPS).json['results'],[])
+        self.assertEqual(self.bob.post('/api/personal/history',json=data,base_url=HTTPS).status_code,404)
+        self.assertEqual(self.alice.get('/api/state').json['queue'],[])
 
     def test_different_tv_cannot_see_linked_accounts(self):
         self.signup(self.alice,'alice')

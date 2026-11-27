@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 from collections import defaultdict, deque
+from datetime import timedelta
 from urllib.parse import urlencode, urlparse, parse_qs
 from urllib.request import urlopen
 from urllib.error import HTTPError, URLError
@@ -32,7 +33,8 @@ class QbeatSessionInterface(SecureCookieSessionInterface):
 app.session_interface = QbeatSessionInterface()
 app.secret_key = os.environ['SESSION_SECRET']
 app.config.update(MAX_CONTENT_LENGTH=524288, SESSION_COOKIE_HTTPONLY=True,
-                  SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=os.getenv('COOKIE_SECURE') == '1')
+                  SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=os.getenv('COOKIE_SECURE') == '1',
+                  PERMANENT_SESSION_LIFETIME=timedelta(days=400))
 DB = os.getenv('DATABASE', '/var/lib/qbeat/queue.db')
 PUBLIC_URL = os.getenv('PUBLIC_URL', 'https://qbeat.stream').rstrip('/')
 HOST_PIN = os.environ['HOST_PIN']
@@ -44,6 +46,7 @@ search_locks = [threading.Lock() for _ in range(64)]
 search_retry_until = 0
 COLORS = ('#d6fa77', '#b2a0ed', '#ffb3c6', '#79d9f2', '#ffc978', '#91e5b0', '#f2f0e9', '#ff9d85')
 ICONS = ('♫', '🎧', '🎸', '🎤', '🪩', '✨', '🌴', '🦊', '🐱', '🔥', '💃', '🚀', '💖')
+SKIP_VOTE_THRESHOLD = 3
 AVATAR_DIR = os.path.join(os.path.dirname(DB), 'avatars')
 
 
@@ -61,11 +64,15 @@ def init():
         CREATE TABLE IF NOT EXISTS songs (
           id INTEGER PRIMARY KEY, video_id TEXT NOT NULL, title TEXT NOT NULL,
           artist TEXT NOT NULL, guest TEXT NOT NULL, guest_id TEXT NOT NULL,
-          status TEXT NOT NULL DEFAULT 'queued', created REAL NOT NULL);
+          status TEXT NOT NULL DEFAULT 'queued', hidden INTEGER NOT NULL DEFAULT 0,
+          dedication TEXT NOT NULL DEFAULT '', created REAL NOT NULL);
         CREATE UNIQUE INDEX IF NOT EXISTS active_video ON songs(video_id)
           WHERE status IN ('queued','playing');
+        CREATE TABLE IF NOT EXISTS skip_votes (
+          song_id INTEGER NOT NULL, guest_id TEXT NOT NULL, created REAL NOT NULL,
+          PRIMARY KEY(song_id, guest_id));
         CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1),
-          paused INTEGER DEFAULT 0, accepting INTEGER DEFAULT 1,
+          paused INTEGER DEFAULT 0, accepting INTEGER DEFAULT 1, autoplay INTEGER NOT NULL DEFAULT 1,
           player TEXT DEFAULT '', heartbeat REAL DEFAULT 0);
         INSERT OR IGNORE INTO settings(id) VALUES(1);
         CREATE TABLE IF NOT EXISTS player_events (
@@ -80,6 +87,19 @@ def init():
           video_id TEXT PRIMARY KEY, seconds INTEGER, label TEXT NOT NULL, is_live INTEGER NOT NULL DEFAULT 0,
           expires REAL NOT NULL);
         ''')
+        columns = {r['name'] for r in c.execute('PRAGMA table_info(video_details)')}
+        if 'blocked_reason' not in columns:
+            c.execute('ALTER TABLE video_details ADD COLUMN blocked_reason TEXT')
+            c.execute('DELETE FROM video_details')
+        song_columns = {r['name'] for r in c.execute('PRAGMA table_info(songs)')}
+        if 'hidden' not in song_columns:
+            c.execute('ALTER TABLE songs ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0')
+        if 'dedication' not in song_columns:
+            c.execute("ALTER TABLE songs ADD COLUMN dedication TEXT NOT NULL DEFAULT ''")
+        settings_columns = {r['name'] for r in c.execute('PRAGMA table_info(settings)')}
+        if 'autoplay' not in settings_columns:
+            c.execute('ALTER TABLE settings ADD COLUMN autoplay INTEGER NOT NULL DEFAULT 1')
+        c.execute("INSERT OR IGNORE INTO profiles(id,name,color,icon) VALUES('','Qbeat Radio',?,'📻')", (COLORS[3],))
 
 
 def limited(bucket, limit, seconds):
@@ -121,6 +141,10 @@ def video_id(value):
 
 
 def metadata(vid):
+    with db() as c:
+        saved = c.execute('SELECT video_id,title,artist FROM library_videos WHERE video_id=? AND updated>?', (vid, time.time()-86400)).fetchone()
+    if saved:
+        return dict(saved)
     key = 'video:' + vid
     if key in cache and cache[key][0] > time.time():
         return cache[key][1]
@@ -128,6 +152,7 @@ def metadata(vid):
         'url': 'https://www.youtube.com/watch?v=' + vid, 'format': 'json'}))
     result = dict(video_id=vid, title=data['title'][:250], artist=data.get('author_name', 'YouTube')[:150])
     cache[key] = (time.time() + 3600, result)
+    app.remember_videos([result])
     return result
 
 
@@ -186,8 +211,8 @@ def enrich_durations(results):
         fetched = {}
         try:
             details = remote_json('https://www.googleapis.com/youtube/v3/videos?' + urlencode(dict(
-                key=API_KEY, part='contentDetails,snippet', id=','.join(missing),
-                fields='items(id,contentDetails(duration),snippet(liveBroadcastContent))')))
+                key=API_KEY, part='contentDetails,snippet,status', id=','.join(missing),
+                fields='items(id,contentDetails(duration,contentRating/ytRating),snippet(liveBroadcastContent),status/embeddable)')))
             for item in details.get('items', []):
                 vid = item.get('id') if isinstance(item, dict) else None
                 if not isinstance(vid, str) or vid not in missing:
@@ -195,24 +220,30 @@ def enrich_durations(results):
                 live = (item.get('snippet') or {}).get('liveBroadcastContent')
                 seconds = parse_duration((item.get('contentDetails') or {}).get('duration'))
                 label = 'LIVE' if live == 'live' else 'Scheduled' if live == 'upcoming' else duration_label(seconds)
-                fetched[vid] = dict(seconds=seconds if live not in ('live', 'upcoming') else None,
+                rating = (item.get('contentDetails') or {}).get('contentRating') or {}
+                reason = ('Age-restricted — cannot play in Qbeat' if rating.get('ytRating') == 'ytAgeRestricted'
+                          else 'Embedding blocked — cannot play in Qbeat' if (item.get('status') or {}).get('embeddable') is False else '')
+                fetched[vid] = dict(blocked_reason=reason, seconds=seconds if live not in ('live', 'upcoming') else None,
                                     label=label, is_live=int(live == 'live'), expires=time.time()+86400)
         except (HTTPError, URLError, TimeoutError, ValueError, KeyError, TypeError, AttributeError) as exc:
             app.logger.warning('YouTube durations unavailable status=%s', getattr(exc, 'code', type(exc).__name__))
         with db() as c:
             for vid in missing:
                 detail = fetched.get(vid, dict(seconds=None, label='Length unavailable', is_live=0, expires=time.time()+120))
-                c.execute('INSERT OR REPLACE INTO video_details VALUES(?,?,?,?,?)', (vid, detail['seconds'], detail['label'], detail['is_live'], detail['expires']))
+                c.execute('INSERT OR REPLACE INTO video_details(video_id,seconds,label,is_live,expires,blocked_reason) VALUES(?,?,?,?,?,?)',
+                          (vid, detail['seconds'], detail['label'], detail['is_live'], detail['expires'], detail.get('blocked_reason')))
                 saved[vid] = detail
             c.execute('DELETE FROM video_details WHERE expires<?', (time.time(),))
     for item in results:
         detail = saved.get(item['video_id'], {})
+        item['blocked_reason'] = detail.get('blocked_reason') or ''
         item.update(duration_seconds=detail.get('seconds'), duration_label=detail.get('label', 'Length unavailable'), is_live=bool(detail.get('is_live', False)))
     return results
 
 
 @app.before_request
 def guard():
+    session.permanent = True
     if 'guest_id' not in session:
         session['guest_id'] = secrets.token_urlsafe(18)
     if request.method in ('POST', 'DELETE'):
@@ -265,22 +296,36 @@ def tv_app_download():
                                as_attachment=True, download_name='Qbeat-Fire-TV.apk')
 
 
+def mask_hidden(songs):
+    """Hide a queued song's details from everyone but its own guest until it plays."""
+    for item in songs:
+        item['masked'] = bool(item['status'] == 'queued' and item['hidden'] and not item['mine'])
+        if item['masked']:
+            item.update(video_id=None, title='', artist='', display_title='Next song is hidden',
+                        display_artist='', guest='', guest_photo=None, dedication='')
+    return songs
+
+
 @app.get('/api/state')
 def state():
     with db() as c:
         settings = dict(c.execute('SELECT * FROM settings WHERE id=1').fetchone())
-        songs = [format_track(dict(r)) for r in c.execute("""SELECT s.id,s.video_id,s.title,s.artist,s.status,
+        songs = mask_hidden([format_track(dict(r)) for r in c.execute("""SELECT s.id,s.video_id,s.title,s.artist,s.status,s.hidden,s.dedication,
+            (s.guest_id=?) AS mine,
             CASE WHEN p.name IS NOT NULL AND p.name!='' THEN p.name ELSE s.guest END AS guest,
             COALESCE(p.color,'#d6fa77') AS guest_color,COALESCE(p.icon,'♫') AS guest_icon,
             CASE WHEN p.photo IS NOT NULL THEN '/avatars/'||p.photo ELSE NULL END AS guest_photo
             FROM songs s LEFT JOIN profiles p ON p.id=s.guest_id
-            WHERE s.status IN ('queued','playing') ORDER BY s.id""")]
+            WHERE s.status IN ('queued','playing') ORDER BY s.id""", (session['guest_id'],))])
         last_error = c.execute('SELECT song_id,code,browser,created FROM player_events ORDER BY id DESC LIMIT 1').fetchone() if session.get('host') else None
-    return jsonify(now=next((s for s in songs if s['status'] == 'playing'), None),
-                   queue=[s for s in songs if s['status'] == 'queued'],
-                   paused=bool(settings['paused']), accepting=bool(settings['accepting']),
+        now = next((s for s in songs if s['status'] == 'playing'), None)
+        skip_votes = c.execute('SELECT COUNT(*) FROM skip_votes WHERE song_id=?', (now['id'],)).fetchone()[0] if now else 0
+        skip_voted = bool(now and c.execute('SELECT 1 FROM skip_votes WHERE song_id=? AND guest_id=?', (now['id'], session['guest_id'])).fetchone())
+    return jsonify(now=now, queue=[s for s in songs if s['status'] == 'queued'],
+                   paused=bool(settings['paused']), accepting=bool(settings['accepting']), autoplay=bool(settings['autoplay']),
                    player_online=time.time() - settings['heartbeat'] < 15,
                    host=bool(session.get('host')), search_enabled=bool(API_KEY), guest_url=PUBLIC_URL + '/',
+                   skip_votes=skip_votes, skip_vote_threshold=SKIP_VOTE_THRESHOLD, skip_voted=skip_voted,
                    last_player_error=dict(last_error) if last_error else None)
 
 
@@ -451,10 +496,10 @@ def search():
             reasons = set()
         safe_reasons = ','.join(sorted(re.sub(r'[^A-Za-z0-9_.-]', '', str(v))[:80] for v in reasons if v))
         app.logger.warning('YouTube search failed status=%s reasons=%s', e.code, safe_reasons or 'unspecified')
-        metadata = [entry.get('metadata', {}) for entry in details.get('details', []) if isinstance(entry, dict)]
+        quota_metadata = [entry.get('metadata', {}) for entry in details.get('details', []) if isinstance(entry, dict)]
         daily = bool(reasons & {'quotaExceeded', 'dailyLimitExceeded'}) or any(
             isinstance(value, dict) and ('/d/' in str(value.get('quota_unit', '')) or 'perday' in str(value.get('quota_limit', '')).lower())
-            for value in metadata)
+            for value in quota_metadata)
         if daily:
             return error('YouTube’s daily search allowance has been used. Try a previously searched artist or paste a YouTube video link. New searches return after the quota resets.', 503)
         if reasons & {'rateLimitExceeded', 'userRateLimitExceeded'} or e.code == 429:
@@ -487,7 +532,9 @@ def add():
     if not vid:
         return error('Choose a valid YouTube video.')
     try:
-        song = metadata(vid)
+        song = enrich_durations([metadata(vid)])[0]
+        if song.get('blocked_reason'):
+            return error(song['blocked_reason'] + '. Choose another version.', 422)
     except (HTTPError, URLError, TimeoutError, ValueError, KeyError):
         return error('This video is unavailable. Try another song.', 422)
     try:
@@ -499,11 +546,46 @@ def add():
                 return error('The queue is full. Try again after a few songs.')
             if c.execute("SELECT COUNT(*) FROM songs WHERE guest_id=? AND status='queued'", (session['guest_id'],)).fetchone()[0] >= 3:
                 return error('You already have three songs waiting. Let someone else pick!')
-            c.execute('INSERT INTO songs(video_id,title,artist,guest,guest_id,created) VALUES(?,?,?,?,?,?)',
-                      (vid, song['title'], song['artist'], str(data.get('guest', 'Guest')).strip()[:30] or 'Guest', session['guest_id'], time.time()))
+            c.execute('INSERT INTO songs(video_id,title,artist,guest,guest_id,hidden,dedication,created) VALUES(?,?,?,?,?,?,?,?)',
+                      (vid, song['title'], song['artist'], str(data.get('guest', 'Guest')).strip()[:30] or 'Guest', session['guest_id'],
+                       int(bool(data.get('hidden'))), str(data.get('dedication', '')).strip()[:80], time.time()))
         return jsonify(ok=True), 201
     except sqlite3.IntegrityError:
         return error('That song is already playing or in the queue.', 409)
+
+
+@app.post('/api/queue/cancel')
+def cancel():
+    data = request.get_json() or {}
+    song_id = data.get('id')
+    if type(song_id) is not int or song_id < 1:
+        return error('Choose a queued song to cancel.')
+    with db() as c:
+        changed = c.execute("UPDATE songs SET status='removed' WHERE id=? AND guest_id=? AND status='queued'",
+                            (song_id, session['guest_id'])).rowcount
+        if not changed:
+            return error('This song is no longer waiting or belongs to another guest.', 409)
+    return jsonify(ok=True)
+
+
+@app.post('/api/queue/skip-vote')
+def skip_vote():
+    if limited(('skipvote', request.remote_addr), 20, 60):
+        return error('Too many requests. Please wait a minute.', 429)
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        current = c.execute("SELECT id FROM songs WHERE status='playing'").fetchone()
+        if not current:
+            return error('Nothing is playing right now.')
+        c.execute('DELETE FROM skip_votes WHERE song_id!=?', (current['id'],))
+        c.execute('INSERT OR IGNORE INTO skip_votes(song_id,guest_id,created) VALUES(?,?,?)', (current['id'], session['guest_id'], time.time()))
+        votes = c.execute('SELECT COUNT(*) FROM skip_votes WHERE song_id=?', (current['id'],)).fetchone()[0]
+        skipped = votes >= SKIP_VOTE_THRESHOLD
+        if skipped:
+            c.execute("UPDATE songs SET status='skipped' WHERE id=?", (current['id'],))
+            c.execute("UPDATE songs SET status='playing' WHERE id=(SELECT MIN(id) FROM songs WHERE status='queued')")
+            c.execute('DELETE FROM skip_votes WHERE song_id=?', (current['id'],))
+    return jsonify(ok=True, skipped=skipped, votes=0 if skipped else votes, needed=SKIP_VOTE_THRESHOLD)
 
 
 @app.post('/api/host/control')
@@ -521,6 +603,8 @@ def control():
             c.execute('UPDATE settings SET paused=0 WHERE id=1')
         elif action == 'requests':
             c.execute('UPDATE settings SET accepting=? WHERE id=1', (int(bool(data.get('enabled'))),))
+        elif action == 'autoplay':
+            c.execute('UPDATE settings SET autoplay=? WHERE id=1', (int(bool(data.get('enabled'))),))
         elif action == 'remove':
             c.execute("UPDATE songs SET status='removed' WHERE id=? AND status='queued'", (data.get('id'),))
         elif action == 'skip':
@@ -529,6 +613,15 @@ def control():
         else:
             return error('Unknown control.')
     return jsonify(ok=True)
+
+
+def autoplay_pick(c):
+    """A random pick from the ~100 most recently completed songs, to fill a silent room."""
+    row = c.execute('''SELECT video_id,title,artist FROM (
+        SELECT video_id,title,artist,MAX(COALESCE(played_at,created)) AS last_played
+        FROM songs WHERE status='played' GROUP BY video_id ORDER BY last_played DESC LIMIT 100)
+        ORDER BY RANDOM() LIMIT 1''').fetchone()
+    return dict(row) if row else None
 
 
 @app.post('/api/host/player')
@@ -557,10 +650,18 @@ def player():
                 c.execute('DELETE FROM player_events WHERE id <= (SELECT MAX(id)-100 FROM player_events)')
                 app.logger.warning('YouTube player error code=%s song_id=%s browser=%s', code, current['id'], request.user_agent.string[:300])
         if data.get('ended') is not None and current and current['id'] == data['ended']:
-            c.execute("UPDATE songs SET status='played' WHERE id=?", (current['id'],))
+            c.execute("UPDATE songs SET status='played',played_at=unixepoch() WHERE id=?", (current['id'],))
             current = None
         if not current and not s['paused']:
-            c.execute("UPDATE songs SET status='playing' WHERE id=(SELECT MIN(id) FROM songs WHERE status='queued')")
+            promoted = c.execute("UPDATE songs SET status='playing' WHERE id=(SELECT MIN(id) FROM songs WHERE status='queued')").rowcount
+            if not promoted and s['autoplay']:
+                pick = autoplay_pick(c)
+                if pick:
+                    try:
+                        c.execute('INSERT INTO songs(video_id,title,artist,guest,guest_id,status,created) VALUES(?,?,?,?,?,?,?)',
+                                  (pick['video_id'], pick['title'], pick['artist'], 'Qbeat Radio', '', 'playing', time.time()))
+                    except sqlite3.IntegrityError:
+                        pass
     return jsonify(ok=True)
 
 
@@ -572,5 +673,7 @@ def health():
 
 
 init()
+from history import register_history
+register_history(app, db, error, format_track)
 from personal import register_personal
 register_personal(app, db, lambda vid: metadata(vid), error, limited, format_track)
