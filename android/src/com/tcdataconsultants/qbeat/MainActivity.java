@@ -65,7 +65,7 @@ public final class MainActivity extends Activity {
     private String currentAvatar="";
     private boolean compactMode=false,introductions=true,introducing=false;
     private int introGeneration=0;
-    private String pickedName="Guest",pickedIcon="♫",sourceLabel="Shared room",loadedSource="";
+    private String pickedName="Guest",pickedIcon="♫",pickedDedication="",sourceLabel="Shared room",loadedSource="";
     private int pickedColor=LIME;
     private FrameLayout screen;
     private LinearLayout introOverlay,identityRow;
@@ -76,7 +76,7 @@ public final class MainActivity extends Activity {
     private boolean countdownEnabled=false;
     private int totalRemaining=0;
     private TextView countdownView;
-    private TextView title, subtitle, status, connection;
+    private TextView title, subtitle, dedicationView, status, connection;
     private WebView video;
     private Button playButton, pauseButton;
     private final Runnable pollLoop=()->poll(null);
@@ -141,6 +141,7 @@ public final class MainActivity extends Activity {
         comingNext=text("",16,LIME);comingNext.setPadding(dp(18),dp(11),dp(18),dp(11));comingNext.setBackgroundColor(0xff282234);comingNext.setMaxLines(2);comingNext.setVisibility(View.GONE);left.addView(comingNext);gap(left,10);
         title=text("The room is yours.",20,INK);title.setMaxLines(1);title.setEllipsize(android.text.TextUtils.TruncateAt.END);left.addView(title);
         LinearLayout identity=row();identityRow=identity;subtitle=text("Scan the QR code and make the first pick.",11,MUTED);subtitle.setMaxLines(2);identity.addView(subtitle,new LinearLayout.LayoutParams(0,-2,1));guestPhoto=new ImageView(this);guestPhoto.setScaleType(ImageView.ScaleType.CENTER_CROP);guestPhoto.setVisibility(View.GONE);LinearLayout.LayoutParams avatarLp=new LinearLayout.LayoutParams(dp(26),dp(26));avatarLp.setMargins(dp(8),0,0,0);identity.addView(guestPhoto,avatarLp);left.addView(identity);gap(left,6);
+        dedicationView=text("",12,LIME);dedicationView.setTypeface(Typeface.create("sans-serif",Typeface.ITALIC));dedicationView.setMaxLines(2);dedicationView.setEllipsize(android.text.TextUtils.TruncateAt.END);dedicationView.setVisibility(View.GONE);left.addView(dedicationView);gap(left,6);
         status=text("Connect this TV to start playing the queue.",11,PURPLE);status.setMinHeight(dp(30));status.setMaxLines(2);left.addView(status);gap(left,4);
         LinearLayout controls=row();controlRow=controls;
         playButton=button("Connect player",()->{if(!connected){connected=true;poll(null);}else retry();});
@@ -190,6 +191,7 @@ public final class MainActivity extends Activity {
         currentId=next;currentVideo=vid;
         title.setText(song==null?"The room is yours.":song.optString("display_title",song.optString("title")));
         if(song==null){subtitle.setText("Scan the QR code and make the first pick.");}else{String prefix=song.optString("display_artist",song.optString("artist"))+"  ·  Picked by ";String who=song.optString("guest");SpannableString line=new SpannableString(prefix+who+" "+song.optString("guest_icon","♫"));line.setSpan(new ForegroundColorSpan(guestColor(song)),prefix.length(),prefix.length()+who.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);subtitle.setText(line);pickedName=who;pickedIcon=song.optString("guest_icon","♫");pickedColor=guestColor(song);}
+        pickedDedication=song==null?"":song.optString("dedication","");updateDedication();
         loadGuestPhoto(song==null?"":song.optString("guest_photo",""));
         JSONArray queue=state.optJSONArray("queue");nextTitle=queue!=null&&queue.length()>0?queue.optJSONObject(0).optString("display_title",queue.optJSONObject(0).optString("title")):"";queueList.removeAllViews();if(queue==null||queue.length()==0)queueList.addView(text("Your next great pick goes here.",11,MUTED));else for(int i=0;i<Math.min(3,queue.length());i++){JSONObject s=queue.optJSONObject(i);TextView item=text((i+1)+"  "+s.optString("display_title",s.optString("title")),12,INK);item.setMaxLines(2);item.setEllipsize(android.text.TextUtils.TruncateAt.END);queueList.addView(item);TextView guest=text(s.optString("guest")+" "+s.optString("guest_icon","♫"),10,guestColor(s));guest.setMaxLines(1);queueList.addView(guest);gap(queueList,7);}
         if(connected&&ytReady){
@@ -206,7 +208,7 @@ public final class MainActivity extends Activity {
     private void cancelIntro(){introGeneration++;introducing=false;if(introOverlay!=null){introOverlay.animate().cancel();introOverlay.setVisibility(View.GONE);}if(root!=null)root.setVisibility(View.VISIBLE);}
     private void startIntro(){
         cancelIntro();introducing=true;final int generation=introGeneration;final long track=currentId;
-        video.evaluateJavascript("setPaused(true)",null);root.setVisibility(View.GONE);introOverlay.setVisibility(View.VISIBLE);introName.setText("Picked by "+pickedName+" "+pickedIcon);introName.setTextColor(pickedColor);introSong.setText(title.getText());
+        video.evaluateJavascript("setPaused(true)",null);root.setVisibility(View.GONE);introOverlay.setVisibility(View.VISIBLE);introName.setText("Picked by "+pickedName+" "+pickedIcon);introName.setTextColor(pickedColor);introSong.setText(pickedDedication.isEmpty()?title.getText():title.getText()+"\n“"+pickedDedication+"”");
         introPhoto.setImageDrawable(guestPhoto.getDrawable());introPhoto.setVisibility(guestPhoto.getDrawable()!=null&&!currentAvatar.isEmpty()?View.VISIBLE:View.GONE);introIcon.setText(pickedIcon);introIcon.setVisibility(introPhoto.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE);
         introOverlay.setTranslationX(getResources().getDisplayMetrics().widthPixels);introOverlay.setAlpha(0f);
         introOverlay.animate().translationX(0).alpha(1f).setDuration(300).withEndAction(()->ui.postDelayed(()->{
@@ -249,11 +251,12 @@ public final class MainActivity extends Activity {
         rightColumn.setVisibility(stageMode?View.GONE:View.VISIBLE);
         LinearLayout.LayoutParams videoSize=compactMode?new LinearLayout.LayoutParams(dp(356),dp(200)):new LinearLayout.LayoutParams(-1,0,1);videoSize.gravity=Gravity.CENTER_HORIZONTAL;video.setLayoutParams(videoSize);leftColumn.setGravity(compactMode?Gravity.CENTER_VERTICAL:Gravity.TOP);title.setTextSize(compactMode?30:20);title.setMaxLines(compactMode?2:1);subtitle.setTextSize(compactMode?15:11);
         for(int i=0;i<leftColumn.getChildCount();i++){
-            View child=leftColumn.getChildAt(i);if(child==comingNext||child==countdownView)continue;
+            View child=leftColumn.getChildAt(i);if(child==comingNext||child==countdownView||child==dedicationView)continue;
             child.setVisibility(!stageMode||child==video||(compactMode&&(child==title||child==identityRow))||(stageControls&&(child==controlRow||child==status))?View.VISIBLE:View.GONE);
         }
-        updateNext();updateCountdown();immersive();
+        updateNext();updateCountdown();updateDedication();immersive();
     }
+    private void updateDedication(){if(dedicationView==null)return;boolean show=!pickedDedication.isEmpty()&&(!stageMode||compactMode);dedicationView.setVisibility(show?View.VISIBLE:View.GONE);if(show)dedicationView.setText("“"+pickedDedication+"”");}
     private void updateNext(){if(comingNext==null)return;boolean show=connected&&!playbackFailed&&secondsRemaining>0&&secondsRemaining<=10&&!nextTitle.isEmpty();comingNext.setVisibility(show?View.VISIBLE:View.GONE);if(show)comingNext.setText("COMING NEXT  ·  "+nextTitle+"  ·  in "+secondsRemaining+"s");}
     private void updateCountdown(){if(countdownView==null)return;boolean show=countdownEnabled&&connected&&!introducing&&!playbackFailed&&currentId>=0&&totalRemaining>0;countdownView.setVisibility(show?View.VISIBLE:View.GONE);if(show){int hours=totalRemaining/3600,minutes=(totalRemaining%3600)/60,seconds=totalRemaining%60;String value=hours>0?String.format(java.util.Locale.US,"%d:%02d:%02d",hours,minutes,seconds):String.format(java.util.Locale.US,"%d:%02d",minutes,seconds);countdownView.setText("Time left  "+value);}}
     private void revealControls(){if(stageMode){stageControls=true;applyStage();playButton.requestFocus();}}
@@ -264,7 +267,7 @@ public final class MainActivity extends Activity {
         @JavascriptInterface public void progress(String vid,double elapsed,double duration){ui.post(()->{if(!foreground||introducing||!vid.equals(currentVideo)||Double.isNaN(duration)||Double.isInfinite(duration)||Double.isNaN(elapsed)||Double.isInfinite(elapsed))return;double left=duration-elapsed;totalRemaining=duration>0&&left>0?(int)Math.ceil(left):0;secondsRemaining=duration>0&&left>0&&left<=10?(int)Math.ceil(left):0;updateNext();updateCountdown();});}
         @JavascriptInterface public void ready(){ui.post(()->{ytReady=true;loadedId=-1;if(signedIn){status.setText("YouTube player ready. Connect this TV to begin.");poll(null);}});}
         @JavascriptInterface public void ended(String vid){ui.post(()->{if(!connected||introducing||playbackFailed||!vid.equals(currentVideo))return;try{poll(new JSONObject().put("ended",currentId));}catch(Exception ignored){}});}
-        @JavascriptInterface public void playing(){ui.post(()->{if(introducing)return;playbackFailed=false;if(stageMode&&stageControls){stageControls=false;applyStage();}if(status!=null)status.setText("Now playing · "+sourceLabel);});}
+        @JavascriptInterface public void playing(){ui.post(()->{if(introducing)return;playbackFailed=false;if(status!=null)status.setText("Now playing · "+sourceLabel);});}
         @JavascriptInterface public void blocked(){ui.post(()->{playbackFailed=true;revealControls();status.setText("Press Play inside the video, or select Retry track to enable sound.");playButton.setText("Enable sound");});}
         @JavascriptInterface public void loadFailed(){ui.post(()->{playbackFailed=true;status.setText("YouTube could not load. Check the connection and reopen Qbeat.");});}
         @JavascriptInterface public void error(int code){ui.post(()->{
@@ -277,6 +280,14 @@ public final class MainActivity extends Activity {
     @Override protected void onResume(){super.onResume();foreground=true;immersive();if(video!=null)video.onResume();if(signedIn)poll(null);}
     @Override protected void onPause(){foreground=false;cancelIntro();loadedId=-1;ui.removeCallbacks(pollLoop);if(video!=null){video.evaluateJavascript("setPaused(true)",null);video.onPause();}super.onPause();}
     @Override protected void onDestroy(){foreground=false;ui.removeCallbacksAndMessages(null);if(video!=null){video.removeJavascriptInterface("Qbeat");video.destroy();video=null;}network.shutdownNow();super.onDestroy();}
+    @Override public boolean dispatchKeyEvent(KeyEvent event){
+        int code=event.getKeyCode();
+        boolean direction=code==KeyEvent.KEYCODE_DPAD_UP||code==KeyEvent.KEYCODE_DPAD_DOWN||code==KeyEvent.KEYCODE_DPAD_LEFT||code==KeyEvent.KEYCODE_DPAD_RIGHT;
+        if(signedIn&&stageMode&&!stageControls&&direction&&event.getAction()==KeyEvent.ACTION_DOWN&&event.getRepeatCount()==0){
+            revealControls();return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
     @Override public boolean onKeyDown(int code,KeyEvent event){
         if(signedIn&&event.getRepeatCount()==0&&code==KeyEvent.KEYCODE_MENU){if(stageMode){stageControls=!stageControls;applyStage();if(stageControls)playButton.requestFocus();else video.requestFocus();}else showMore();return true;}
         if(signedIn&&event.getRepeatCount()==0&&code==KeyEvent.KEYCODE_BACK&&stageMode){stageMode=false;prefs.edit().putBoolean("stage",false).apply();applyStage();playButton.requestFocus();return true;}

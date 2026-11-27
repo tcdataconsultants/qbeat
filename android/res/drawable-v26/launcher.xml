@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Fractional padding scales with the launcher's actual tile size. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item><shape android:shape="rectangle"><solid android:color="#111014" /></shape></item>
+    <item>
+        <inset android:drawable="@drawable/banner"
+            android:insetLeft="16%" android:insetRight="16%"
+            android:insetTop="16%" android:insetBottom="16%" />
+    </item>
+</layer-list>

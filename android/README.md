@@ -12,9 +12,25 @@ Native Java TV activity with a visible YouTube WebView player, native queue/QR s
 
 Install over version 1.0.0 to retain the host session. The same signing identity is used for updates. New native controls and launcher artwork require updating the APK; website changes arrive on refresh.
 
-Public download: https://qbeat.stream/qbeat.apk?v=1.2.2
+Public download: https://qbeat.stream/qbeat.apk?v=1.3.0
 
 Installation guide: https://qbeat.stream/tv-app
+
+## Version 1.3.0
+
+Shows a guest's optional song dedication (e.g. "For the birthday girl 🎂") under the now-playing title, and in the picked-by introduction screen. Dedications, hidden/surprise picks, the crowd skip-vote, and Qbeat Radio autoplay are all driven by the backend, so most of that feature set reached this TV app automatically on its next poll — only the dedication display required a native UI change.
+
+## Version 1.2.5
+
+Removes the automatic iframe blur and native focus transfer introduced in 1.2.3. Playback events no longer hide Qbeat controls or change remote focus. In fullscreen TV mode, a direction-button press reveals native controls and focuses Connect/Retry; Menu still toggles controls. Keeps the padded launcher artwork from 1.2.4. Physical Fire TV navigation still needs device confirmation.
+
+## Version 1.2.4
+
+Adds padding around the existing launcher artwork for both application/activity icons and the TV banner. API 26+ uses proportional insets; older Fire OS versions use fixed insets. Includes the playback focus adjustment from 1.2.3. Install over the existing app to retain settings. Actual launcher cropping and icon caching require confirmation on the device.
+
+## Version 1.2.3
+
+Moves remote focus away from the YouTube iframe when playback resumes or TV controls are dismissed. Fullscreen watching uses a neutral native focus target instead of leaving focus on YouTube buttons. YouTube controls remain accessible with the remote. This addresses one possible cause of persistent controls; physical Fire TV verification is still needed.
 
 ## Version 1.2.2
 
